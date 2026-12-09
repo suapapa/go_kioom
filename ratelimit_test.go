@@ -160,3 +160,58 @@ func TestOtherTRsNotThrottled(t *testing.T) {
 		t.Errorf("unrelated TR appears throttled, took %v", elapsed)
 	}
 }
+
+// TestQuoteChartReducedTRsDefaultLimits verifies every 국내주식 시세/차트 TR
+// named in the 2026-12-09 유량제어 일시 감축 notice is throttled to 3 req/s
+// by default, and that TRs outside the notice (e.g. ka10087 시간외단일가)
+// keep the server-side limit.
+func TestQuoteChartReducedTRsDefaultLimits(t *testing.T) {
+	for _, apiID := range quoteChartReducedTRs {
+		if got := defaultRateLimits[apiID]; got != 3 {
+			t.Errorf("defaultRateLimits[%s] = %d, want 3", apiID, got)
+		}
+	}
+	if _, ok := defaultRateLimits["ka10087"]; ok {
+		t.Errorf("ka10087 (시간외단일가) is not in the notice's 대상 TR list but is throttled")
+	}
+	if len(quoteChartReducedTRs) != 21 {
+		t.Errorf("quoteChartReducedTRs has %d entries, want 21 (13 시세 + 8 차트)", len(quoteChartReducedTRs))
+	}
+}
+
+// TestStockQuoteRateLimitDefault verifies a 시세 TR (ka10004 주식호가요청) is
+// paced to 3 req/s by default, matching the notice's 유량제어 변경.
+func TestStockQuoteRateLimitDefault(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("api-id") != "ka10004" {
+			t.Errorf("expected api-id ka10004, got %s", r.Header.Get("api-id"))
+		}
+		json.NewEncoder(w).Encode(StockQuoteResponse{})
+	}))
+	defer server.Close()
+
+	client := NewClient("app", "sec", WithMockDomain())
+	client.baseURL = server.URL
+
+	const calls = 4
+	start := time.Now()
+	for i := 0; i < calls; i++ {
+		req, err := NewGeneratedRequest("ka10004")
+		if err != nil {
+			t.Fatalf("alloc request: %v", err)
+		}
+		res, err := NewGeneratedResponse("ka10004")
+		if err != nil {
+			t.Fatalf("alloc response: %v", err)
+		}
+		if err := client.CallGeneratedAPI(context.Background(), "ka10004", req, res); err != nil {
+			t.Fatalf("call %d: unexpected error: %v", i, err)
+		}
+	}
+	elapsed := time.Since(start)
+
+	// 4 calls at 3 req/s need at least 3 intervals ≈ 1s. Allow slack for timers.
+	if min := 900 * time.Millisecond; elapsed < min {
+		t.Errorf("4 calls completed in %v, expected at least %v (3 req/s spacing)", elapsed, min)
+	}
+}
